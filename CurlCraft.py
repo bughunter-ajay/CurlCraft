@@ -1,78 +1,170 @@
 # -*- coding: utf-8 -*-
 # =============================================================================
-# CurlCraft - Burp Suite Extension
+# CurlCraft - cURL Command Importer  (Burp Suite Extension)  v1.0.1
 # Language : Python (Jython 2.7)
 #
+# What it does:
+#   Takes a cURL command (e.g. from the browser's "Copy as cURL"), builds the
+#   equivalent raw HTTP request, and sends it to Burp Repeater or Intruder.
+#
 # Installation:
-#   Extender -> Extensions -> Add -> Extension Type: Python -> select this file
-#   Requires Jython standalone JAR configured in Extender -> Options
+#   Extensions -> Installed -> Add -> Extension type: Python -> select this file
+#   Requires the Jython standalone JAR set in Extensions -> Extension settings
 #
 # Features:
 #   - REST/JSON, SOAP/XML, GraphQL, multipart/form-data, URL-encoded
 #   - ANSI-C $'...' quoting, --json flag (curl 7.82+)
-#   - Syntax-highlighted Raw Request preview pane
-#   - Dedicated Body sub-tab
-#   - Summary panel with validation warnings
-#   - Send to Repeater / Intruder
-#   - Import cURL from file
-#   - Editable tab name with sequential auto-counter + reset
-#   - Buttons disabled until cURL is pasted, then colourised
+#   - Raw Request preview in Burp's native message editor
+#     (search, raw/hex views, Inspector)
+#   - Summary and Body tabs in Burp's native text editor
+#   - Validation warnings (invalid JSON, Content-Length, port/scheme, files)
+#   - Send to Repeater / Intruder, Import cURL from a .txt file
+#   - Editable Repeater tab name with sequential auto-counter + reset
+#   - Parsing, formatting and file reads run off the Swing UI thread
 # =============================================================================
 
 import re
 import os
 import json
+import base64
 import random
 import string
-import datetime
 from urlparse import urlparse
 
-from burp import IBurpExtender, ITab
+from burp import IBurpExtender, ITab, IExtensionStateListener
 
-from java.awt import (BorderLayout, Dimension, Font, Color,
-                      GridBagLayout, GridBagConstraints, Insets, FlowLayout)
+from java.awt import BorderLayout, Dimension, Font, Color, FlowLayout
 from java.awt.event import ActionListener
+from java.lang import Throwable
 from javax.swing import (
-    JPanel, JButton, JTextArea, JTextPane, JScrollPane, JLabel,
-    JTextField, JSplitPane, BorderFactory, JOptionPane, JTabbedPane,
-    SwingUtilities, Box, BoxLayout, JTable, JFileChooser
+    JPanel, JButton, JTextArea, JScrollPane, JLabel, JTextField, JSplitPane,
+    BorderFactory, JOptionPane, JTabbedPane, SwingUtilities, SwingWorker,
+    BoxLayout, JFileChooser, Timer
 )
 from javax.swing.border import TitledBorder
 from javax.swing.event import DocumentListener
-from javax.swing.table import DefaultTableModel
-from javax.swing.text import SimpleAttributeSet, StyleConstants
 from javax.swing.filechooser import FileNameExtensionFilter
 
 
-# =============================================================================
-# Non-editable history table model
-# =============================================================================
-class NonEditableTableModel(DefaultTableModel):
-    def isCellEditable(self, row, col):
-        return False
+EXTENSION_NAME = "CurlCraft - cURL Importer"
+TAB_CAPTION    = "CurlCraft"
+REPEATER_PREFIX = "CurlCraft"
+
+# Shared size cap for anything read from disk: imported .txt files and
+# files referenced with -F 'field=@/path'.
+MAX_FILE_BYTES = 1 * 1024 * 1024   # 1 MB
+
+# Delay after the last keystroke before the input state is re-evaluated.
+INPUT_DEBOUNCE_MS = 250
+
+SUMMARY_PLACEHOLDER = "[ Parse a cURL command to see the summary here. ]"
+BODY_PLACEHOLDER    = "[ Body will appear here after parsing. ]"
+STATUS_IDLE         = "Paste a cURL command above to get started."
+
+COLOR_DISABLED_BG = Color(210, 210, 210)
+COLOR_DISABLED_FG = Color(150, 150, 150)
+COLOR_IDLE        = Color(120, 120, 120)
+COLOR_OK          = Color(40, 140, 40)
+COLOR_ERR         = Color(180, 30, 30)
+
+
+def _to_bytes(value):
+    """Return a byte string (Jython str). Text is encoded as UTF-8."""
+    if value is None:
+        return ""
+    if isinstance(value, unicode):
+        return value.encode("utf-8")
+    return str(value)
+
+
+def _error_text(err):
+    """Readable message for a Python or Java exception."""
+    if isinstance(err, Throwable):
+        return err.getMessage() or err.toString()
+    try:
+        msg = unicode(err)
+    except Exception:
+        msg = repr(err)
+    return msg or err.__class__.__name__
 
 
 # =============================================================================
-# DocumentListener that fires whenever the cURL input text changes
+# Background work: runs `work` off the EDT, then calls back on the EDT.
+# =============================================================================
+class BackgroundTask(SwingWorker):
+    def __init__(self, work, on_success, on_error, on_finally=None):
+        SwingWorker.__init__(self)
+        self._work       = work
+        self._on_success = on_success
+        self._on_error   = on_error
+        self._on_finally = on_finally
+        self._result     = None
+        self._error      = None
+
+    def doInBackground(self):
+        try:
+            self._result = self._work()
+        except Exception as e:
+            self._error = e
+        except Throwable as t:
+            self._error = t
+        return None
+
+    def done(self):
+        # Runs on the Event Dispatch Thread.
+        try:
+            if self._error is not None:
+                self._on_error(self._error)
+            else:
+                self._on_success(self._result)
+        finally:
+            if self._on_finally is not None:
+                self._on_finally()
+
+
+# =============================================================================
+# Input listener: every edit only restarts a timer (debounce). The real
+# check runs once typing pauses for INPUT_DEBOUNCE_MS.
 # =============================================================================
 class CurlInputListener(DocumentListener):
-    def __init__(self, ext):
-        self.ext = ext
+    def __init__(self, timer):
+        self._timer = timer
 
     def insertUpdate(self, e):
-        self.ext._on_curl_changed()
+        self._timer.restart()
 
     def removeUpdate(self, e):
-        self.ext._on_curl_changed()
+        self._timer.restart()
 
     def changedUpdate(self, e):
-        self.ext._on_curl_changed()
+        # Attribute changes only; the text did not change.
+        pass
+
+
+class InputSettledAction(ActionListener):
+    def __init__(self, ext): self.ext = ext
+    def actionPerformed(self, event):
+        self.ext._refresh_input_state()
+
+
+# =============================================================================
+# Result of parsing + formatting a cURL command (built off the EDT)
+# =============================================================================
+class Analysis(object):
+    def __init__(self, parsed, raw_bytes, java_request, warnings,
+                 summary_bytes, body_bytes):
+        self.parsed        = parsed
+        self.raw_bytes     = raw_bytes       # byte str of the full request
+        self.java_request  = java_request    # byte[] for Burp
+        self.warnings      = warnings
+        self.summary_bytes = summary_bytes   # byte[] for the Summary editor
+        self.body_bytes    = body_bytes      # byte[] for the Body editor
 
 
 # =============================================================================
 # BurpExtender
 # =============================================================================
-class BurpExtender(IBurpExtender, ITab):
+class BurpExtender(IBurpExtender, ITab, IExtensionStateListener):
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -82,23 +174,34 @@ class BurpExtender(IBurpExtender, ITab):
         self._helpers     = callbacks.getHelpers()
         self._tab_counter = 1
         self._last_parsed = None
+        self._has_input   = False
+        self._busy        = False
+        self._input_timer = None
 
-        callbacks.setExtensionName("CurlCraft")
+        callbacks.setExtensionName(EXTENSION_NAME)
+        callbacks.registerExtensionStateListener(self)
         SwingUtilities.invokeLater(self._build_ui)
-        print("[*] CurlCraft loaded.")
+        print("[*] %s loaded." % EXTENSION_NAME)
+
+    def extensionUnloaded(self):
+        if self._input_timer is not None:
+            self._input_timer.stop()
+        print("[*] %s unloaded." % EXTENSION_NAME)
 
     # ------------------------------------------------------------------
-    # Build UI
+    # Build UI (runs on the EDT)
     # ------------------------------------------------------------------
     def _build_ui(self):
         self._main_panel = JPanel(BorderLayout(6, 6))
         self._main_panel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8))
 
         # -- Header ------------------------------------------------------
-        title = JLabel("CurlCraft")
+        title = JLabel(EXTENSION_NAME)
         title.setFont(Font("SansSerif", Font.BOLD, 18))
         title.setForeground(Color(255, 102, 0))
-        sub = JLabel("Paste any cURL command (REST, SOAP/XML, GraphQL, multipart) and send to Burp Repeater/Intruder.")
+        sub = JLabel("Paste a cURL command (REST, SOAP/XML, GraphQL, multipart). "
+                     "CurlCraft builds the HTTP request and sends it to "
+                     "Repeater or Intruder.")
         sub.setFont(Font("SansSerif", Font.PLAIN, 11))
         sub.setForeground(Color(100, 100, 100))
         hdr = JPanel(BorderLayout())
@@ -109,14 +212,18 @@ class BurpExtender(IBurpExtender, ITab):
         # -- cURL input --------------------------------------------------
         self._curl_input = JTextArea()
         self._curl_input.setFont(Font("Monospaced", Font.PLAIN, 12))
-        self._curl_input.setLineWrap(True)
-        self._curl_input.setWrapStyleWord(False)
+        # No soft wrap: Swing's wrapping of one very long line (e.g. a large
+        # JSON body from "Copy as cURL") takes seconds and freezes the UI.
+        self._curl_input.setLineWrap(False)
         self._curl_input.setToolTipText(
             "Paste your cURL command here. Multi-line (backslash "
             "continuation) and $'...' ANSI-C quoting are supported."
         )
-        # Attach document listener - enables buttons when text is present
-        self._curl_input.getDocument().addDocumentListener(CurlInputListener(self))
+
+        self._input_timer = Timer(INPUT_DEBOUNCE_MS, InputSettledAction(self))
+        self._input_timer.setRepeats(False)
+        self._curl_input.getDocument().addDocumentListener(
+            CurlInputListener(self._input_timer))
 
         in_scroll = JScrollPane(self._curl_input)
         in_scroll.setBorder(BorderFactory.createTitledBorder(
@@ -128,34 +235,22 @@ class BurpExtender(IBurpExtender, ITab):
         in_scroll.setPreferredSize(Dimension(800, 180))
 
         # -- Output tabs (Summary / Raw Request / Body) ------------------
+        # All three use Burp's native editors.
         self._tabs = JTabbedPane()
 
-        # Tab 0: Summary
-        self._summary_area = JTextArea()
-        self._summary_area.setFont(Font("Monospaced", Font.PLAIN, 11))
-        self._summary_area.setEditable(False)
-        self._summary_area.setBackground(Color(250, 250, 250))
-        self._summary_area.setText("[ Parse a cURL command to see the summary here. ]")
-        self._tabs.addTab("Summary", JScrollPane(self._summary_area))
+        self._summary_editor = self._callbacks.createTextEditor()
+        self._summary_editor.setEditable(False)
+        self._tabs.addTab("Summary", self._summary_editor.getComponent())
 
-        # Tab 1: Raw Request (syntax-highlighted JTextPane)
-        self._raw_pane = JTextPane()
-        self._raw_pane.setFont(Font("Monospaced", Font.PLAIN, 11))
-        self._raw_pane.setEditable(False)
-        self._raw_pane.setBackground(Color(250, 250, 250))
-        self._tabs.addTab("Raw Request", JScrollPane(self._raw_pane))
+        self._request_editor = self._callbacks.createMessageEditor(None, False)
+        self._tabs.addTab("Raw Request", self._request_editor.getComponent())
 
-        # Tab 2: Body
-        self._body_area = JTextArea()
-        self._body_area.setFont(Font("Monospaced", Font.PLAIN, 11))
-        self._body_area.setEditable(False)
-        self._body_area.setBackground(Color(250, 250, 250))
-        self._body_area.setForeground(Color(0, 110, 0))
-        self._body_area.setLineWrap(True)
-        self._body_area.setText("[ Body will appear here after parsing. ]")
-        self._tabs.addTab("Body", JScrollPane(self._body_area))
+        self._body_editor = self._callbacks.createTextEditor()
+        self._body_editor.setEditable(False)
+        self._tabs.addTab("Body", self._body_editor.getComponent())
 
         self._tabs.setPreferredSize(Dimension(800, 300))
+        self._reset_outputs()
 
         # -- Split pane --------------------------------------------------
         split = JSplitPane(JSplitPane.VERTICAL_SPLIT, in_scroll, self._tabs)
@@ -169,12 +264,12 @@ class BurpExtender(IBurpExtender, ITab):
         # Row 1: Tab name + counter reset
         tab_row = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2))
         tab_row.add(JLabel("Repeater Tab Name:"))
-        self._tab_name_field = JTextField("CurlCraft #1", 18)
+        self._tab_name_field = JTextField("%s #1" % REPEATER_PREFIX, 18)
         self._tab_name_field.setFont(Font("Monospaced", Font.PLAIN, 12))
         tab_row.add(self._tab_name_field)
         self._counter_label = JLabel("  (next: #1)")
         self._counter_label.setFont(Font("SansSerif", Font.PLAIN, 11))
-        self._counter_label.setForeground(Color(120, 120, 120))
+        self._counter_label.setForeground(COLOR_IDLE)
         tab_row.add(self._counter_label)
         reset_btn = JButton("Reset Counter")
         reset_btn.setToolTipText("Reset the auto-counter back to 1.")
@@ -184,58 +279,45 @@ class BurpExtender(IBurpExtender, ITab):
 
         # Row 2: Action buttons
         btn_row = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2))
-
-        # Each entry: (button_ref_name, label, tooltip, action_class,
-        #              enabled_bg, enabled_fg, starts_enabled)
         btn_specs = [
             ("_parse_btn",    "Parse & Preview",  "Parse cURL and populate all preview tabs.",
-             ParseAction,      Color(30, 100, 200),  Color.WHITE, False),
+             ParseAction,        Color(30, 100, 200)),
             ("_repeater_btn", "Send to Repeater", "Send the parsed request to Burp Repeater.",
-             SendRepeaterAction, Color(255, 102, 0),  Color.WHITE, False),
+             SendRepeaterAction, Color(255, 102, 0)),
             ("_intruder_btn", "Send to Intruder", "Send to Burp Intruder.",
-             SendIntruderAction, Color(120, 0, 200),  Color.WHITE, False),
+             SendIntruderAction, Color(120, 0, 200)),
         ]
-
-        # Track (button, enabled_bg, enabled_fg) for toggling
         self._action_buttons = []
-
-        for attr, label, tip, action_cls, en_bg, en_fg, starts_on in btn_specs:
+        for attr, label, tip, action_cls, en_bg in btn_specs:
             btn = JButton(label)
             btn.setToolTipText(tip)
             btn.setOpaque(True)
-            btn.addActionListener(action_cls(self))
-            btn.setEnabled(starts_on)
-            # Apply disabled look initially
-            btn.setBackground(Color(210, 210, 210))
-            btn.setForeground(Color(150, 150, 150))
             btn.setFont(Font("SansSerif", Font.BOLD, 12))
+            btn.addActionListener(action_cls(self))
             setattr(self, attr, btn)
             btn_row.add(btn)
-            self._action_buttons.append((btn, en_bg, en_fg))
+            self._action_buttons.append((btn, en_bg, Color.WHITE))
+        self._apply_button_state()
 
-        # Separator
         sep = JLabel("  |  ")
         sep.setForeground(Color(180, 180, 180))
         btn_row.add(sep)
 
-        # Import (always enabled - it IS how you get curl in)
         self._import_btn = JButton("Import File")
-        self._import_btn.setToolTipText("Load a cURL command from a text file.")
+        self._import_btn.setToolTipText("Load a cURL command from a .txt file (max 1 MB).")
         self._import_btn.addActionListener(ImportAction(self))
         btn_row.add(self._import_btn)
 
-        # Clear (always enabled)
         self._clear_btn = JButton("Clear")
         self._clear_btn.setToolTipText("Clear the input and all preview panes.")
         self._clear_btn.addActionListener(ClearAction(self))
         btn_row.add(self._clear_btn)
-
         south.add(btn_row)
 
         # Row 3: Status bar
-        self._status = JLabel("  Paste a cURL command above to get started.")
+        self._status = JLabel()
         self._status.setFont(Font("SansSerif", Font.PLAIN, 11))
-        self._status.setForeground(Color(120, 120, 120))
+        self.set_status_idle()
         stat_row = JPanel(FlowLayout(FlowLayout.LEFT, 6, 1))
         stat_row.add(self._status)
         south.add(stat_row)
@@ -245,217 +327,234 @@ class BurpExtender(IBurpExtender, ITab):
         self._main_panel.add(split, BorderLayout.CENTER)
         self._main_panel.add(south, BorderLayout.SOUTH)
 
+        self._callbacks.customizeUiComponent(self._main_panel)
         self._callbacks.addSuiteTab(self)
 
     # ------------------------------------------------------------------
     # ITab
     # ------------------------------------------------------------------
     def getTabCaption(self):
-        return "CurlCraft"
+        return TAB_CAPTION
 
     def getUiComponent(self):
         return self._main_panel
 
     # ------------------------------------------------------------------
-    # Called on every keystroke / paste in the input area
+    # Input state (called by the debounce timer, on the EDT)
     # ------------------------------------------------------------------
-    def _on_curl_changed(self):
-        """Enable / disable and colourise action buttons based on input content."""
-        has_curl = len(self._curl_input.getText().strip()) > 0
-
-        for btn, en_bg, en_fg in self._action_buttons:
-            btn.setEnabled(has_curl)
-            if has_curl:
-                btn.setBackground(en_bg)
-                btn.setForeground(en_fg)
-            else:
-                btn.setBackground(Color(210, 210, 210))
-                btn.setForeground(Color(150, 150, 150))
-
-        if has_curl:
+    def _refresh_input_state(self):
+        has_input = len(self._curl_input.getText().strip()) > 0
+        if has_input == self._has_input:
+            return
+        self._has_input = has_input
+        self._apply_button_state()
+        if self._busy:
+            return
+        if has_input:
             self.set_status("Ready to parse or send.", ok=True)
         else:
-            self._status.setText("  Paste a cURL command above to get started.")
-            self._status.setForeground(Color(120, 120, 120))
+            self.set_status_idle()
+
+    def _apply_button_state(self):
+        enabled = self._has_input and not self._busy
+        for btn, en_bg, en_fg in self._action_buttons:
+            btn.setEnabled(enabled)
+            btn.setBackground(en_bg if enabled else COLOR_DISABLED_BG)
+            btn.setForeground(en_fg if enabled else COLOR_DISABLED_FG)
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        self._import_btn.setEnabled(not busy)
+        self._clear_btn.setEnabled(not busy)
+        self._apply_button_state()
 
     # ------------------------------------------------------------------
     # Status bar
     # ------------------------------------------------------------------
     def set_status(self, msg, ok=True):
         self._status.setText("  " + msg)
-        self._status.setForeground(
-            Color(40, 140, 40) if ok else Color(180, 30, 30)
+        self._status.setForeground(COLOR_OK if ok else COLOR_ERR)
+
+    def set_status_idle(self):
+        self._status.setText("  " + STATUS_IDLE)
+        self._status.setForeground(COLOR_IDLE)
+
+    # ------------------------------------------------------------------
+    # Run work in the background with the action buttons locked
+    # ------------------------------------------------------------------
+    def run_in_background(self, busy_msg, work, on_success, on_error):
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.set_status(busy_msg, ok=True)
+        BackgroundTask(work, on_success, on_error,
+                       lambda: self._set_busy(False)).execute()
+
+    # ------------------------------------------------------------------
+    # Parse + format (runs OFF the EDT; touches no Swing components)
+    # ------------------------------------------------------------------
+    def analyse(self, raw_text):
+        if not raw_text or not raw_text.strip():
+            raise ValueError("Input is empty. Please paste a cURL command.")
+        parsed    = CurlParser().parse(raw_text)
+        raw_bytes = build_raw_http(parsed)
+        warnings  = validate_parsed(parsed)
+        summary   = build_summary(parsed, warnings)
+        body      = parsed.body if parsed.body else "(no body)"
+        return Analysis(
+            parsed, raw_bytes,
+            self._helpers.stringToBytes(raw_bytes),
+            warnings,
+            self._helpers.stringToBytes(_to_bytes(summary)),
+            self._helpers.stringToBytes(body),
         )
 
-    # ------------------------------------------------------------------
-    # Parse
-    # ------------------------------------------------------------------
-    def parse_curl(self):
-        raw = self._curl_input.getText().strip()
-        if not raw:
-            raise ValueError("Input is empty. Please paste a cURL command.")
-        return CurlParser().parse(raw)
-
-    # ------------------------------------------------------------------
-    # Populate all output tabs
-    # ------------------------------------------------------------------
-    def populate_all_tabs(self, parsed):
-        raw_str  = build_raw_http(parsed)
-        warnings = validate_parsed(parsed)
-        self._populate_summary(parsed, warnings)
-        highlight_pane(self._raw_pane, raw_str)
-        self._body_area.setText(parsed.body if parsed.body else "(no body)")
-        if parsed.body:
-            self._tabs.setTitleAt(2, "Body (%d B)" % len(parsed.body.encode("utf-8")))
-        else:
-            self._tabs.setTitleAt(2, "Body")
-        self._tabs.setSelectedIndex(1)
-        return raw_str, warnings
-
-    def _populate_summary(self, parsed, warnings):
-        ct = ""
-        for name, val in parsed.headers:
-            if name.lower() == "content-type":
-                ct = val
-                break
-        body_size = len(parsed.body.encode("utf-8")) if parsed.body else 0
-        lines = [
-            "=" * 52,
-            "  REQUEST SUMMARY",
-            "=" * 52,
-            "  Protocol    : %s" % ("HTTPS" if parsed.is_https else "HTTP"),
-            "  Host        : %s" % parsed.host,
-            "  Port        : %d" % parsed.port,
-            "  Method      : %s" % parsed.method,
-            "  Path        : %s" % parsed.path,
-            "  Content-Type: %s" % (ct if ct else "(none)"),
-            "  Body Size   : %d bytes" % body_size,
-            "  Headers     : %d" % len(parsed.headers),
-            "",
-        ]
-        if warnings:
-            lines += ["-" * 52, "  WARNINGS", "-" * 52]
-            for w in warnings:
-                lines.append("  [!] " + w)
-            lines.append("")
-        else:
-            lines.append("  [OK] No issues detected.")
-        self._summary_area.setText("\n".join(lines))
-        self._summary_area.setCaretPosition(0)
-
-    # ------------------------------------------------------------------
-    # Prepare Java-typed args (shared by Repeater + Intruder)
-    # ------------------------------------------------------------------
-    def _prepare_java_args(self, parsed):
+    @staticmethod
+    def check_target(parsed):
         if not parsed.host:
             raise ValueError("Host is empty. Check the URL contains http:// or https://.")
         if not (1 <= parsed.port <= 65535):
             raise ValueError("Port %r is not in the valid range 1-65535." % parsed.port)
-        raw_str    = build_raw_http(parsed)
-        j_host     = str(parsed.host)
-        j_port     = int(parsed.port)
-        j_https    = bool(parsed.is_https)
-        java_bytes = self._helpers.stringToBytes(raw_str)
-        return j_host, j_port, j_https, java_bytes, raw_str
 
     # ------------------------------------------------------------------
-    # Consume the current tab caption and advance the counter
+    # Output panes (EDT)
     # ------------------------------------------------------------------
-    def _consume_tab_caption(self):
-        caption = str(self._tab_name_field.getText()).strip()
-        if not caption:
-            caption = "CurlCraft #%d" % self._tab_counter
+    def show_analysis(self, a):
+        self._last_parsed = a.parsed
+        self._summary_editor.setText(a.summary_bytes)
+        self._request_editor.setMessage(a.java_request, True)
+        self._body_editor.setText(a.body_bytes)
+        if a.parsed.body:
+            self._tabs.setTitleAt(2, "Body (%d B)" % len(a.parsed.body))
+        else:
+            self._tabs.setTitleAt(2, "Body")
+
+    def show_parse_error(self, err):
+        self._summary_editor.setText(self._helpers.stringToBytes(
+            _to_bytes(u"[ PARSE ERROR ]\n\n" + _error_text(err))))
+        self._tabs.setSelectedIndex(0)
+
+    def _reset_outputs(self):
+        self._summary_editor.setText(self._helpers.stringToBytes(SUMMARY_PLACEHOLDER))
+        self._request_editor.setMessage(self._helpers.stringToBytes(""), True)
+        self._body_editor.setText(self._helpers.stringToBytes(BODY_PLACEHOLDER))
+        self._tabs.setTitleAt(2, "Body")
+        self._last_parsed = None
+
+    # ------------------------------------------------------------------
+    # Repeater tab caption / counter (EDT)
+    # ------------------------------------------------------------------
+    def current_tab_caption(self):
+        caption = self._tab_name_field.getText().strip()
+        return caption or "%s #%d" % (REPEATER_PREFIX, self._tab_counter)
+
+    def advance_tab_counter(self):
         self._tab_counter += 1
-        nxt = "CurlCraft #%d" % self._tab_counter
-        self._tab_name_field.setText(nxt)
+        self._tab_name_field.setText("%s #%d" % (REPEATER_PREFIX, self._tab_counter))
         self._counter_label.setText("  (next: #%d)" % self._tab_counter)
-        return caption
 
-    # ------------------------------------------------------------------
-    # Send to Repeater
-    # ------------------------------------------------------------------
-    def send_to_repeater(self, parsed):
-        j_host, j_port, j_https, java_bytes, raw_str = self._prepare_java_args(parsed)
-        caption = self._consume_tab_caption()
-        print("[CurlCraft] Repeater: %s://%s:%d  tab='%s'"
-              % ("https" if j_https else "http", j_host, j_port, caption))
-        self._callbacks.sendToRepeater(j_host, j_port, j_https, java_bytes, caption)
-        return raw_str
+    def reset_tab_counter(self):
+        self._tab_counter = 1
+        self._tab_name_field.setText("%s #1" % REPEATER_PREFIX)
+        self._counter_label.setText("  (next: #1)")
 
-    # ------------------------------------------------------------------
-    # Send to Intruder
-    # ------------------------------------------------------------------
-    def send_to_intruder(self, parsed):
-        j_host, j_port, j_https, java_bytes, raw_str = self._prepare_java_args(parsed)
-        print("[CurlCraft] Intruder: %s://%s:%d"
-              % ("https" if j_https else "http", j_host, j_port))
-        self._callbacks.sendToIntruder(j_host, j_port, j_https, java_bytes)
-        return raw_str
+
+def _target_label(parsed):
+    return "%s://%s:%d" % ("https" if parsed.is_https else "http",
+                           parsed.host, parsed.port)
 
 
 # =============================================================================
-# Action Listeners
+# Action Listeners (actionPerformed runs on the EDT; heavy work is handed
+# to BackgroundTask)
 # =============================================================================
 
 class ParseAction(ActionListener):
     def __init__(self, ext): self.ext = ext
+
     def actionPerformed(self, event):
-        try:
-            parsed = self.ext.parse_curl()
-            self.ext._last_parsed = parsed
-            raw_str, warnings = self.ext.populate_all_tabs(parsed)
-            msg = "Parsed OK  |  %s  %s://%s:%d%s" % (
-                parsed.method,
-                "https" if parsed.is_https else "http",
-                parsed.host, parsed.port,
-                parsed.path[:50]
-            )
-            if warnings:
-                msg += "  [%d warning(s)]" % len(warnings)
-            self.ext.set_status(msg, ok=(len(warnings) == 0))
-        except Exception as e:
-            self.ext._summary_area.setText("[ PARSE ERROR ]\n\n" + str(e))
-            self.ext.set_status("Parse error: " + str(e), ok=False)
+        ext = self.ext
+        raw = ext._curl_input.getText()
+
+        def on_success(a):
+            ext.show_analysis(a)
+            ext._tabs.setSelectedIndex(1)
+            p = a.parsed
+            msg = "Parsed OK  |  %s  %s%s" % (p.method, _target_label(p), p.path[:50])
+            if a.warnings:
+                msg += "  [%d warning(s) - see Summary]" % len(a.warnings)
+            ext.set_status(msg, ok=not a.warnings)
+
+        def on_error(err):
+            ext.show_parse_error(err)
+            ext.set_status("Parse error: " + _error_text(err), ok=False)
+
+        ext.run_in_background("Parsing...", lambda: ext.analyse(raw),
+                              on_success, on_error)
 
 
-class SendRepeaterAction(ActionListener):
+class _SendAction(ActionListener):
+    """Parse in the background, then hand the request to a Burp tool."""
+    TOOL = ""
+
     def __init__(self, ext): self.ext = ext
+
+    def send(self, a):
+        raise NotImplementedError
+
     def actionPerformed(self, event):
-        try:
-            parsed = self.ext.parse_curl()
-            self.ext._last_parsed = parsed
-            self.ext.populate_all_tabs(parsed)
-            self.ext.send_to_repeater(parsed)
-            self.ext.set_status(
-                "Sent to Repeater  |  %s://%s:%d  [%s]" % (
-                    "https" if parsed.is_https else "http",
-                    parsed.host, parsed.port, parsed.method), ok=True)
-        except Exception as e:
+        ext = self.ext
+        raw = ext._curl_input.getText()
+
+        def work():
+            a = ext.analyse(raw)
+            ext.check_target(a.parsed)
+            return a
+
+        def on_success(a):
+            ext.show_analysis(a)
+            try:
+                self.send(a)
+            except Exception as e:
+                on_error(e)
+                return
+            except Throwable as t:
+                on_error(t)
+                return
+            ext.set_status("Sent to %s  |  %s  [%s]" % (
+                self.TOOL, _target_label(a.parsed), a.parsed.method), ok=True)
+
+        def on_error(err):
+            ext.show_parse_error(err)
+            ext.set_status("%s error: %s" % (self.TOOL, _error_text(err)), ok=False)
             JOptionPane.showMessageDialog(
-                self.ext._main_panel,
-                "Failed to send to Repeater:\n\n" + str(e),
+                ext._main_panel,
+                "Failed to send to %s:\n\n%s" % (self.TOOL, _error_text(err)),
                 "Error", JOptionPane.ERROR_MESSAGE)
-            self.ext.set_status("Repeater error: " + str(e), ok=False)
+
+        ext.run_in_background("Preparing request for %s..." % self.TOOL,
+                              work, on_success, on_error)
 
 
-class SendIntruderAction(ActionListener):
-    def __init__(self, ext): self.ext = ext
-    def actionPerformed(self, event):
-        try:
-            parsed = self.ext.parse_curl()
-            self.ext._last_parsed = parsed
-            self.ext.populate_all_tabs(parsed)
-            self.ext.send_to_intruder(parsed)
-            self.ext.set_status(
-                "Sent to Intruder  |  %s://%s:%d  [%s]" % (
-                    "https" if parsed.is_https else "http",
-                    parsed.host, parsed.port, parsed.method), ok=True)
-        except Exception as e:
-            JOptionPane.showMessageDialog(
-                self.ext._main_panel,
-                "Failed to send to Intruder:\n\n" + str(e),
-                "Error", JOptionPane.ERROR_MESSAGE)
-            self.ext.set_status("Intruder error: " + str(e), ok=False)
+class SendRepeaterAction(_SendAction):
+    TOOL = "Repeater"
+
+    def send(self, a):
+        ext, p = self.ext, a.parsed
+        caption = ext.current_tab_caption()
+        print("[CurlCraft] Repeater: %s  tab='%s'" % (_target_label(p), caption))
+        ext._callbacks.sendToRepeater(p.host, p.port, p.is_https,
+                                      a.java_request, caption)
+        ext.advance_tab_counter()
+
+
+class SendIntruderAction(_SendAction):
+    TOOL = "Intruder"
+
+    def send(self, a):
+        ext, p = self.ext, a.parsed
+        print("[CurlCraft] Intruder: %s" % _target_label(p))
+        ext._callbacks.sendToIntruder(p.host, p.port, p.is_https, a.java_request)
 
 
 class ImportAction(ActionListener):
@@ -463,98 +562,86 @@ class ImportAction(ActionListener):
     Load a cURL command from a .txt file into the input area.
 
     Restrictions enforced:
-      - File chooser filter shows .txt files only (user cannot select other types)
-      - Hard reject if the file extension is not .txt (guards against manual path entry)
-      - Hard reject if the file exceeds 1 MB (1,048,576 bytes)
+      - File chooser filter shows .txt files only
+      - Hard reject if the file extension is not .txt (manual path entry)
+      - Hard reject if the file exceeds MAX_FILE_BYTES (1 MB)
+    The file itself is read in the background.
     """
-    MAX_BYTES = 1 * 1024 * 1024   # 1 MB
+    MAX_BYTES = MAX_FILE_BYTES
 
     def __init__(self, ext): self.ext = ext
 
     def actionPerformed(self, event):
+        ext = self.ext
         fc = JFileChooser()
         fc.setDialogTitle("Import cURL Command (.txt, max 1 MB)")
         fc.setFileSelectionMode(JFileChooser.FILES_ONLY)
-
-        # Restrict the chooser UI to .txt files only
         fc.setAcceptAllFileFilterUsed(False)
-        fc.addChoosableFileFilter(
-            FileNameExtensionFilter("Text files (*.txt)", ["txt"])
-        )
+        fc.addChoosableFileFilter(FileNameExtensionFilter("Text files (*.txt)", ["txt"]))
 
-        result = fc.showOpenDialog(self.ext._main_panel)
-        if result != JFileChooser.APPROVE_OPTION:
+        if fc.showOpenDialog(ext._main_panel) != JFileChooser.APPROVE_OPTION:
             return
+        self.import_file(fc.getSelectedFile().getAbsolutePath())
 
-        selected  = fc.getSelectedFile()
-        filepath  = selected.getAbsolutePath()
+    def import_file(self, filepath):
+        ext = self.ext
 
-        # -- Guard 1: extension check (in case path was typed manually) --
         if not filepath.lower().endswith(".txt"):
             JOptionPane.showMessageDialog(
-                self.ext._main_panel,
+                ext._main_panel,
                 "Only .txt files are supported.\n\nSelected: " + filepath,
-                "Invalid File Type",
-                JOptionPane.WARNING_MESSAGE
-            )
-            self.ext.set_status("Import rejected: not a .txt file.", ok=False)
+                "Invalid File Type", JOptionPane.WARNING_MESSAGE)
+            ext.set_status("Import rejected: not a .txt file.", ok=False)
             return
 
-        # -- Guard 2: size check -----------------------------------------
-        file_size = selected.length()   # java.io.File.length() -> long (bytes)
-        if file_size > self.MAX_BYTES:
-            size_kb = file_size / 1024.0
-            JOptionPane.showMessageDialog(
-                self.ext._main_panel,
-                "File is too large to import.\n\n"
-                "  File size : %.1f KB\n"
-                "  Max allowed: 1024 KB (1 MB)\n\n"
-                "Please trim the file and try again." % size_kb,
-                "File Too Large",
-                JOptionPane.WARNING_MESSAGE
-            )
-            self.ext.set_status(
-                "Import rejected: file is %.1f KB (limit is 1 MB)." % size_kb,
-                ok=False
-            )
-            return
+        def work():
+            size = os.path.getsize(filepath)
+            if size > self.MAX_BYTES:
+                return (None, size)
+            with open(filepath, "rb") as fh:
+                data = fh.read(self.MAX_BYTES + 1)
+            return (data.decode("utf-8", "replace"), size)
 
-        # -- Read --------------------------------------------------------
-        try:
-            with open(filepath, "r") as fh:
-                content = fh.read()
-            self.ext._curl_input.setText(content)
-            self.ext.set_status(
-                "Loaded: %s  (%.1f KB)" % (filepath, file_size / 1024.0),
-                ok=True
-            )
-        except Exception as e:
+        def on_success(result):
+            content, size = result
+            if content is None:
+                size_kb = size / 1024.0
+                JOptionPane.showMessageDialog(
+                    ext._main_panel,
+                    "File is too large to import.\n\n"
+                    "  File size : %.1f KB\n"
+                    "  Max allowed: 1024 KB (1 MB)\n\n"
+                    "Please trim the file and try again." % size_kb,
+                    "File Too Large", JOptionPane.WARNING_MESSAGE)
+                ext.set_status("Import rejected: file is %.1f KB (limit is 1 MB)."
+                               % size_kb, ok=False)
+                return
+            ext._curl_input.setText(content)
+            ext._curl_input.setCaretPosition(0)
+            ext.set_status("Loaded: %s  (%.1f KB)" % (filepath, size / 1024.0), ok=True)
+
+        def on_error(err):
             JOptionPane.showMessageDialog(
-                self.ext._main_panel,
-                "Failed to read file:\n\n" + str(e),
+                ext._main_panel, "Failed to read file:\n\n" + _error_text(err),
                 "Import Error", JOptionPane.ERROR_MESSAGE)
-            self.ext.set_status("Import error: " + str(e), ok=False)
+            ext.set_status("Import error: " + _error_text(err), ok=False)
+
+        ext.run_in_background("Reading %s..." % filepath, work, on_success, on_error)
 
 
 class ClearAction(ActionListener):
     def __init__(self, ext): self.ext = ext
     def actionPerformed(self, event):
-        self.ext._curl_input.setText("")
-        self.ext._summary_area.setText("[ Parse a cURL command to see the summary here. ]")
-        self.ext._raw_pane.setText("")
-        self.ext._body_area.setText("[ Body will appear here after parsing. ]")
-        self.ext._tabs.setTitleAt(2, "Body")
-        self.ext._last_parsed = None
-        self.ext._status.setText("  Paste a cURL command above to get started.")
-        self.ext._status.setForeground(Color(120, 120, 120))
+        ext = self.ext
+        ext._curl_input.setText("")
+        ext._reset_outputs()
+        ext.set_status_idle()
 
 
 class ResetCounterAction(ActionListener):
     def __init__(self, ext): self.ext = ext
     def actionPerformed(self, event):
-        self.ext._tab_counter = 1
-        self.ext._tab_name_field.setText("CurlCraft #1")
-        self.ext._counter_label.setText("  (next: #1)")
+        self.ext.reset_tab_counter()
         self.ext.set_status("Counter reset to 1.", ok=True)
 
 
@@ -563,15 +650,16 @@ class ResetCounterAction(ActionListener):
 # =============================================================================
 class ParsedRequest(object):
     def __init__(self):
-        self.host         = ""
-        self.port         = 80
-        self.is_https     = False
-        self.method       = "GET"
-        self.path         = "/"
-        self.headers      = []
-        self.body         = ""
-        self.is_multipart = False
-        self.form_fields  = []
+        self.host           = ""
+        self.port           = 80
+        self.is_https       = False
+        self.method         = "GET"
+        self.path           = "/"
+        self.headers        = []
+        self.body           = ""    # byte str (UTF-8 for text, raw for files)
+        self.is_multipart   = False
+        self.form_fields    = []
+        self.parse_warnings = []    # problems found while parsing (e.g. files)
 
 
 # =============================================================================
@@ -738,7 +826,8 @@ class CurlParser(object):
                 i += 1
                 if i < len(tokens):
                     req.is_multipart = True
-                    req.form_fields.append(self._parse_form_field(tokens[i]))
+                    req.form_fields.append(
+                        self._parse_form_field(tokens[i], req.parse_warnings))
                 i += 1; continue
             if tok in self._USERAGENT_FLAGS:
                 i += 1
@@ -755,8 +844,7 @@ class CurlParser(object):
             if tok in self._USER_FLAGS:
                 i += 1
                 if i < len(tokens) and "authorization" not in header_names:
-                    import base64
-                    enc = base64.b64encode(tokens[i].encode("utf-8")).decode("ascii")
+                    enc = base64.b64encode(_to_bytes(tokens[i]))
                     req.headers.append(("Authorization", "Basic " + enc))
                     header_names.add("authorization")
                 i += 1; continue
@@ -778,9 +866,9 @@ class CurlParser(object):
             )
 
         if json_body is not None:
-            req.body = json_body
+            req.body = _to_bytes(json_body)
         elif data_parts:
-            req.body = "&".join(data_parts)
+            req.body = "&".join(_to_bytes(p) for p in data_parts)
 
         if req.is_multipart and req.form_fields:
             boundary = _random_boundary()
@@ -803,10 +891,15 @@ class CurlParser(object):
             header_names.add("host")
 
         if req.body:
-            body_bytes = req.body.encode("utf-8")
+            for n, v in req.headers:
+                if n.lower() == "content-length" and v.strip() != str(len(req.body)):
+                    req.parse_warnings.append(
+                        "Content-Length mismatch: the cURL command had %s, the "
+                        "extracted body is %d bytes. Header corrected automatically."
+                        % (v.strip(), len(req.body)))
             req.headers = [(n, v) for n, v in req.headers
                            if n.lower() != "content-length"]
-            req.headers.append(("Content-Length", str(len(body_bytes))))
+            req.headers.append(("Content-Length", str(len(req.body))))
 
         return req
 
@@ -830,7 +923,7 @@ class CurlParser(object):
         req.headers.append((name, value))
         seen.add(name.lower())
 
-    def _parse_form_field(self, field_str):
+    def _parse_form_field(self, field_str, warnings):
         field = {"name": "", "value": "", "filename": None, "content_type": None}
         if "=" not in field_str:
             field["name"] = field_str
@@ -846,27 +939,37 @@ class CurlParser(object):
                 field["content_type"] = attr[5:].strip()
             elif attr.lower().startswith("filename="):
                 field["filename"] = attr[9:].strip()
-        if value_part.startswith("@"):
-            filepath = value_part[1:]
-            field["filename"] = field["filename"] or os.path.basename(filepath)
-            if os.path.exists(filepath):
-                try:
-                    with open(filepath, "rb") as fh:
-                        field["value"] = fh.read()
-                    field["content_type"] = field["content_type"] or "application/octet-stream"
-                except Exception as e:
-                    field["value"] = ""
-                    print("[CurlCraft] Warning: could not read %s: %s" % (filepath, str(e)))
-            else:
-                field["value"] = ""
-                print("[CurlCraft] Warning: file not found: " + filepath)
-        else:
+        if not value_part.startswith("@"):
             field["value"] = value_part
+            return field
+
+        filepath = os.path.expanduser(value_part[1:])
+        field["filename"] = field["filename"] or os.path.basename(filepath)
+        field["content_type"] = field["content_type"] or "application/octet-stream"
+        if not os.path.isfile(filepath):
+            warnings.append("Form field '%s': file not found (%s). "
+                            "The part was sent with an empty body."
+                            % (field["name"], filepath))
+            return field
+        try:
+            size = os.path.getsize(filepath)
+            if size > MAX_FILE_BYTES:
+                warnings.append(
+                    "Form field '%s': file %s is %.1f KB, over the 1 MB limit. "
+                    "It was not read; the part was sent with an empty body."
+                    % (field["name"], filepath, size / 1024.0))
+                return field
+            with open(filepath, "rb") as fh:
+                field["value"] = fh.read(MAX_FILE_BYTES + 1)
+        except (IOError, OSError) as e:
+            warnings.append("Form field '%s': could not read %s (%s). "
+                            "The part was sent with an empty body."
+                            % (field["name"], filepath, e))
         return field
 
 
 # =============================================================================
-# Multipart body builder
+# Multipart body builder  -  returns a byte str
 # =============================================================================
 def _random_boundary():
     chars = string.ascii_letters + string.digits
@@ -879,75 +982,85 @@ def build_multipart_body(form_fields, boundary):
         name, value, filename, ct = (
             f["name"], f["value"], f["filename"], f["content_type"]
         )
-        hdr = "--" + boundary + "\r\n"
+        hdr = u"--" + boundary + u"\r\n"
         if filename:
-            hdr += ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n'
+            hdr += (u'Content-Disposition: form-data; name="%s"; filename="%s"\r\n'
                     % (name, filename))
-            hdr += "Content-Type: %s\r\n" % (ct or "application/octet-stream")
+            hdr += u"Content-Type: %s\r\n" % (ct or "application/octet-stream")
         else:
-            hdr += 'Content-Disposition: form-data; name="%s"\r\n' % name
-        hdr += "\r\n"
-        if isinstance(value, bytes):
-            try:
-                value_str = value.decode("latin-1")
-            except Exception:
-                value_str = ""
-        else:
-            value_str = str(value)
-        parts.append(hdr + value_str)
-    return "\r\n".join(parts) + "\r\n--" + boundary + "--\r\n"
+            hdr += u'Content-Disposition: form-data; name="%s"\r\n' % name
+        hdr += u"\r\n"
+        # File contents are already raw bytes; text values are UTF-8 encoded.
+        parts.append(_to_bytes(hdr) + _to_bytes(value))
+    return "\r\n".join(parts) + "\r\n--" + _to_bytes(boundary) + "--\r\n"
 
 
 # =============================================================================
-# build_raw_http
+# build_raw_http  -  returns the full request as a byte str
 # =============================================================================
 def build_raw_http(parsed):
-    lines = ["%s %s HTTP/1.1" % (str(parsed.method), str(parsed.path))]
+    lines = [_to_bytes(u"%s %s HTTP/1.1" % (parsed.method, parsed.path))]
     has_connection = False
     for name, value in parsed.headers:
-        lines.append("%s: %s" % (str(name), str(value)))
-        if str(name).lower() == "connection":
+        lines.append(_to_bytes(name) + ": " + _to_bytes(value))
+        if name.lower() == "connection":
             has_connection = True
     if not has_connection:
         lines.append("Connection: close")
     lines.append("")
-    raw_str = "\r\n".join(lines) + "\r\n"
-    if parsed.body:
-        raw_str += str(parsed.body)
-    return raw_str
+    return "\r\n".join(lines) + "\r\n" + _to_bytes(parsed.body)
+
+
+# =============================================================================
+# build_summary  -  text for the Summary tab
+# =============================================================================
+def build_summary(parsed, warnings):
+    ct = ""
+    for name, val in parsed.headers:
+        if name.lower() == "content-type":
+            ct = val
+            break
+    lines = [
+        u"=" * 52,
+        u"  REQUEST SUMMARY",
+        u"=" * 52,
+        u"  Protocol    : %s" % ("HTTPS" if parsed.is_https else "HTTP"),
+        u"  Host        : %s" % parsed.host,
+        u"  Port        : %d" % parsed.port,
+        u"  Method      : %s" % parsed.method,
+        u"  Path        : %s" % parsed.path,
+        u"  Content-Type: %s" % (ct if ct else "(none)"),
+        u"  Body Size   : %d bytes" % len(parsed.body or ""),
+        u"  Headers     : %d" % len(parsed.headers),
+        u"",
+    ]
+    if warnings:
+        lines += [u"-" * 52, u"  WARNINGS", u"-" * 52]
+        for w in warnings:
+            lines.append(u"  [!] " + _to_bytes(w).decode("utf-8", "replace"))
+        lines.append(u"")
+    else:
+        lines.append(u"  [OK] No issues detected.")
+    return u"\n".join(lines)
 
 
 # =============================================================================
 # validate_parsed  -  returns list of warning strings
 # =============================================================================
 def validate_parsed(parsed):
-    warnings = []
-    ct, cl_original = "", None
+    warnings = list(parsed.parse_warnings)
+    ct = ""
     for name, val in parsed.headers:
-        nl = name.lower()
-        if nl == "content-type":
+        if name.lower() == "content-type":
             ct = val.lower()
-        if nl == "content-length":
-            try:
-                cl_original = int(val)
-            except ValueError:
-                pass
 
-    if parsed.body:
-        actual_len = len(parsed.body.encode("utf-8"))
-        if "application/json" in ct:
-            try:
-                json.loads(parsed.body)
-            except ValueError as e:
-                warnings.append(
-                    "Body is not valid JSON but Content-Type is application/json. "
-                    "(" + str(e) + ")"
-                )
-        if cl_original is not None and cl_original != actual_len:
+    if parsed.body and "application/json" in ct:
+        try:
+            json.loads(parsed.body)
+        except ValueError as e:
             warnings.append(
-                "Content-Length mismatch: original curl had %d B, "
-                "extracted body is %d B. Header corrected automatically."
-                % (cl_original, actual_len)
+                "Body is not valid JSON but Content-Type is application/json. "
+                "(" + str(e) + ")"
             )
 
     if not parsed.host:
@@ -957,56 +1070,3 @@ def validate_parsed(parsed):
     if not parsed.is_https and parsed.port == 443:
         warnings.append("HTTP on port 443 - did you mean HTTPS?")
     return warnings
-
-
-# =============================================================================
-# highlight_pane  -  syntax colouring for the Raw Request JTextPane
-# =============================================================================
-def highlight_pane(text_pane, raw_str):
-    doc = text_pane.getStyledDocument()
-    doc.remove(0, doc.getLength())
-
-    def _a(color, bold=False):
-        a = SimpleAttributeSet()
-        StyleConstants.setForeground(a, color)
-        if bold:
-            StyleConstants.setBold(a, True)
-        return a
-
-    ORANGE = Color(220, 90,  0)
-    DKBLUE = Color(0,   70,  180)
-    BLUE   = Color(0,   100, 200)
-    GRAY   = Color(80,  80,  80)
-    LGRAY  = Color(130, 130, 130)
-    GREEN  = Color(0,   120, 0)
-    BLACK  = Color(20,  20,  20)
-
-    lines   = raw_str.split("\r\n")
-    in_body = False
-
-    for idx, line in enumerate(lines):
-        if idx == 0:
-            parts = line.split(" ", 2)
-            if len(parts) >= 1:
-                doc.insertString(doc.getLength(), parts[0], _a(ORANGE, bold=True))
-            if len(parts) >= 2:
-                doc.insertString(doc.getLength(), " " + parts[1], _a(DKBLUE, bold=True))
-            if len(parts) >= 3:
-                doc.insertString(doc.getLength(), " " + parts[2], _a(LGRAY))
-            doc.insertString(doc.getLength(), "\n", _a(BLACK))
-        elif not in_body and line == "":
-            in_body = True
-            doc.insertString(doc.getLength(), "\n", _a(BLACK))
-        elif not in_body:
-            if ":" in line:
-                ci = line.index(":")
-                doc.insertString(doc.getLength(), line[:ci],     _a(BLUE, bold=True))
-                doc.insertString(doc.getLength(), ":",           _a(LGRAY))
-                doc.insertString(doc.getLength(), line[ci + 1:], _a(GRAY))
-            else:
-                doc.insertString(doc.getLength(), line, _a(GRAY))
-            doc.insertString(doc.getLength(), "\n", _a(BLACK))
-        else:
-            doc.insertString(doc.getLength(), line + "\n", _a(GREEN))
-
-    text_pane.setCaretPosition(0)

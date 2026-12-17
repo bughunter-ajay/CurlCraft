@@ -1,6 +1,8 @@
-# CurlCraft
+# CurlCraft - cURL Command Importer
 
-> A Burp Suite extension that parses any cURL command and sends it directly to Repeater or Intruder — with one click.
+> A Burp Suite extension that **imports** a cURL command (for example from your browser's "Copy as cURL"), builds the matching HTTP request, and sends it to Repeater or Intruder with one click.
+>
+> It does not generate cURL commands. It turns an existing cURL command into a Burp request.
 
 ![Burp Suite](https://img.shields.io/badge/Burp%20Suite-Community%20%7C%20Professional-orange)
 ![Language](https://img.shields.io/badge/Language-Python%20%28Jython%202.7%29-blue)
@@ -22,7 +24,7 @@ CurlCraft adds a dedicated tab to Burp Suite where you can paste any cURL comman
 | SOAP / XML | `curl -X POST ... -H 'SOAPAction: ...' --data-raw '<soap:Envelope>...'` |
 | GraphQL | `curl -X POST ... -d '{"query":"{ users { id } }"}'` |
 | URL-encoded form | `curl -X POST ... -d 'user=admin&pass=secret'` |
-| Multipart / file upload | `curl -F 'file=@/path/to/file.txt'` |
+| Multipart / file upload | `curl -F 'file=@/path/to/file.txt'` (files up to 1 MB) |
 | Basic Auth | `curl -u admin:secret ...` (auto-converts to Authorization header) |
 | ANSI-C quoting | `curl -H $'Content-Type: application/json' ...` |
 | `--json` flag | `curl --json '{"key":"value"}' ...` (curl 7.82+) |
@@ -32,10 +34,12 @@ CurlCraft adds a dedicated tab to Burp Suite where you can paste any cURL comman
 ## Features
 
 - **API-type agnostic parser** — handles all cURL quoting styles and flag variants
-- **Syntax-highlighted preview** — method in orange, headers in blue, body in green
-- **Summary tab** — shows host, port, protocol, method, content-type, body size, and warnings
-- **Body tab** — isolated view of the request body with byte count
-- **Smart validation** — warns on invalid JSON bodies, Content-Length mismatches, wrong port/scheme combinations
+- **Native Burp message editor for the Raw Request** — search, Raw/Hex views and Inspector, like everywhere else in Burp
+- **Summary tab** — host, port, protocol, method, content-type, body size and warnings, in Burp's native text editor
+- **Body tab** — the request body on its own, with byte count, in Burp's native text editor
+- **Smart validation** — warns on invalid JSON bodies, Content-Length mismatches, wrong port/scheme combinations, and `-F @file` uploads that are missing or over 1 MB
+- **Responsive UI** — parsing, request building and file reads run in the background, and input checks are debounced, so large commands don't freeze Burp
+- **Correct byte handling** — UTF-8 bodies and binary `-F @file` uploads are sent byte-for-byte with the right Content-Length
 - **Send to Repeater** — sequential tab naming (CurlCraft #1, #2, ...)
 - **Send to Intruder** — ready for payload fuzzing
 - **Import File** — load a cURL command from a `.txt` file (max 1 MB)
@@ -66,7 +70,7 @@ CurlCraft adds a dedicated tab to Burp Suite where you can paste any cURL comman
 
 1. Open Burp Suite
 2. Go to **Extensions > BApp Store**
-3. Search for **CurlCraft**
+3. Search for **CurlCraft - cURL Importer**
 4. Click **Install**
 
 ### Manual Installation
@@ -124,7 +128,7 @@ curl -X POST https://countries.trevorblades.com/graphql \
 | Tab | Content |
 |---|---|
 | **Summary** | Protocol, host, port, method, path, content-type, body size, warnings |
-| **Raw Request** | Syntax-highlighted full HTTP/1.1 request |
+| **Raw Request** | Full HTTP/1.1 request in Burp's native message editor |
 | **Body** | Request body only, with byte count in the tab label |
 
 ---
@@ -134,3 +138,18 @@ curl -X POST https://countries.trevorblades.com/graphql \
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
 
 ---
+
+## Changelog
+
+### 1.0.1
+- Renamed to **CurlCraft - cURL Importer** to make clear that it imports cURL commands
+- Raw Request tab now uses Burp's native message editor (search, Raw/Hex, Inspector)
+- Summary and Body tabs now use Burp's native text editor
+- `-F 'field=@file'` uploads over 1 MB are skipped, with a warning in the Summary tab
+- Input checks are debounced; parsing, request building and file reads run in a background `SwingWorker`
+- Fixed UTF-8 and binary bodies (Content-Length and bytes now match exactly)
+- Fixed the Content-Length mismatch warning, which never fired before
+- Turned off soft wrap in the input box, so pasting very long single-line commands no longer freezes Burp
+
+### 1.0.0
+- First release
